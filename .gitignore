@@ -1,0 +1,25 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+
+# Virtual environments and local environment files
+.venv/
+venv/
+env/
+.env
+
+# Generated analysis results
+output/
+
+# Input and output video files
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.m4v
+*.mpeg
+*.mpg
+*.wmv
+*.webm
+*.flv
+*.3gp
