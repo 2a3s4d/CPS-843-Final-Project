@@ -91,6 +91,8 @@ def save_camera_stabilization_plot(
     corrected_y_px: np.ndarray,
     pixels_per_meter: float,
     enabled: bool,
+    raw_image_transform: np.ndarray | None = None,
+    corrected_image_transform: np.ndarray | None = None,
 ) -> Path:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -114,7 +116,28 @@ def save_camera_stabilization_plot(
     raw_x, raw_y, corrected_x, corrected_y = (
         interpolate(values) for values in arrays
     )
-    raw_path = bar_path_displacements(raw_x / pixels_per_meter, -raw_y / pixels_per_meter)
+
+    def transform_path(
+        x: np.ndarray,
+        y: np.ndarray,
+        transform: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        points = np.column_stack((x, y)).astype(np.float32)
+        if transform is not None:
+            points = cv2.perspectiveTransform(
+                points.reshape(-1, 1, 2),
+                np.asarray(transform, dtype=np.float32),
+            ).reshape(-1, 2)
+        return points[:, 0], points[:, 1]
+
+    raw_x, raw_y = transform_path(raw_x, raw_y, raw_image_transform)
+    corrected_x, corrected_y = transform_path(
+        corrected_x, corrected_y, corrected_image_transform
+    )
+    raw_path = bar_path_displacements(
+        raw_x / pixels_per_meter,
+        -raw_y / pixels_per_meter,
+    )
     corrected_path = bar_path_displacements(
         corrected_x / pixels_per_meter,
         -corrected_y / pixels_per_meter,

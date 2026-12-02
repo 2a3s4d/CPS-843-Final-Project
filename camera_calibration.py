@@ -26,6 +26,16 @@ class CameraCalibration:
         self.calibration_method = "uniform plate scale"
         return self.pixels_per_meter
 
+    def calibrate_from_rectified_plate(self, plate_radius_pixels: float) -> float:
+        if plate_radius_pixels <= 0:
+            raise ValueError("Rectified plate radius must be positive.")
+        self.pixels_per_meter = plate_radius_pixels * 2.0 / self.plate_diameter_m
+        self.homography = None
+        self.image_rectification = np.eye(3, dtype=np.float32)
+        self.rectification_ratio = 1.0
+        self.calibration_method = "vanishing-point single-view metrology"
+        return self.pixels_per_meter
+
     def calibrate_from_ellipse(
         self,
         center_pixels: tuple[float, float],

@@ -7,6 +7,10 @@ from barbell_detector import HoughPlateDetector, PlateDetection
 from camera_calibration import CameraCalibration
 from camera_stabilization import CameraStabilizer
 from barbell_tracker import detector_point_to_tracker_box
+from plane_rectification import (
+    detect_plane_candidates,
+    frame_transform_with_bounds,
+)
 from visualization import build_rectified_frame_transforms
 
 
@@ -87,6 +91,85 @@ class CameraCalibrationTests(unittest.TestCase):
         world = calibration.to_world(ellipse_points)
         recovered = calibration.to_image(world)
         np.testing.assert_allclose(recovered, ellipse_points, atol=1e-4)
+
+    def test_rectified_plate_scale_uses_known_diameter(self) -> None:
+        calibration = CameraCalibration(plate_diameter_m=0.4)
+
+        scale = calibration.calibrate_from_rectified_plate(80.0)
+
+        self.assertAlmostEqual(scale, 400.0)
+        self.assertEqual(calibration.calibration_method, "vanishing-point single-view metrology")
+
+
+class VanishingPointRectificationTests(unittest.TestCase):
+    def test_recovers_orthogonal_vanishing_points_from_projected_plane(self) -> None:
+        width, height = 640, 480
+        focal = 800.0
+        intrinsic = np.array(
+            [
+                [focal, 0.0, width / 2.0],
+                [0.0, focal, height / 2.0],
+                [0.0, 0.0, 1.0],
+            ]
+        )
+        angle_x, angle_y = np.deg2rad([22.0, -32.0])
+        rotation_x = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, np.cos(angle_x), -np.sin(angle_x)],
+                [0.0, np.sin(angle_x), np.cos(angle_x)],
+            ]
+        )
+        rotation_y = np.array(
+            [
+                [np.cos(angle_y), 0.0, np.sin(angle_y)],
+                [0.0, 1.0, 0.0],
+                [-np.sin(angle_y), 0.0, np.cos(angle_y)],
+            ]
+        )
+        rotation = rotation_y @ rotation_x
+        translation = np.array([0.0, 0.0, 8.0])
+        frame = np.full((height, width, 3), 255, dtype=np.uint8)
+
+        def project(points: np.ndarray) -> np.ndarray:
+            camera_points = (rotation @ points.T).T + translation
+            image_points = (intrinsic @ camera_points.T).T
+            return image_points[:, :2] / image_points[:, 2, None]
+
+        for y in np.linspace(-2.2, 2.2, 9):
+            line = project(np.array([[-3.5, y, 0.0], [3.5, y, 0.0]]))
+            cv2.line(
+                frame,
+                tuple(np.rint(line[0]).astype(int)),
+                tuple(np.rint(line[1]).astype(int)),
+                (0, 0, 0),
+                2,
+            )
+        for x in np.linspace(-3.2, 3.2, 9):
+            line = project(np.array([[x, -2.5, 0.0], [x, 2.5, 0.0]]))
+            cv2.line(
+                frame,
+                tuple(np.rint(line[0]).astype(int)),
+                tuple(np.rint(line[1]).astype(int)),
+                (0, 0, 0),
+                2,
+            )
+
+        candidates = detect_plane_candidates(frame)
+
+        self.assertTrue(candidates)
+        candidate = candidates[0]
+        self.assertAlmostEqual(candidate.focal_length_px, focal, delta=80.0)
+        for vanishing_point in candidate.vanishing_points:
+            rectified_direction = candidate.homography @ np.array(
+                [vanishing_point[0], vanishing_point[1], 1.0]
+            )
+            self.assertLess(abs(float(rectified_direction[2])), 1e-6)
+        transform, size = frame_transform_with_bounds(
+            candidate.homography, width, height
+        )
+        self.assertEqual(transform.shape, (3, 3))
+        self.assertLess(size[0] * size[1], width * height * 20)
 
 
 class RectifiedVideoTests(unittest.TestCase):

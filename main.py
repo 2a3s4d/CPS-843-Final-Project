@@ -13,6 +13,11 @@ from camera_calibration import CameraCalibration
 from camera_stabilization import CameraStabilizer
 from config import ProcessingConfig
 from data_export import AnnotatedVideoWriter, export_csv
+from plane_rectification import (
+    detect_plane_candidates,
+    frame_transform_with_bounds,
+    select_plane_candidate,
+)
 from trajectory import Trajectory, TrajectoryPoint
 from video_processor import VideoProcessor
 from visualization import (
@@ -39,6 +44,11 @@ def parse_args() -> argparse.Namespace:
         help="Odd smoothing window in frames (default: 13)",
     )
     parser.add_argument("--no-stabilization", action="store_true")
+    parser.add_argument(
+        "--vanishing-point-rectification",
+        action="store_true",
+        help="Select a plane from detected vanishing-point candidates and rectify it",
+    )
     return parser.parse_args()
 
 
@@ -66,22 +76,58 @@ def main() -> int:
         video.close()
         raise RuntimeError("Could not read the initial frame.")
 
-    detector = ManualPlateDetector() if args.manual else HoughPlateDetector(
-        min_radius=max(10, min(properties.width, properties.height) // 30),
-        max_radius=max(100, min(properties.width, properties.height) // 2),
+    analysis_image_transform = np.eye(3, dtype=np.float32)
+    analysis_frame_size = (properties.width, properties.height)
+    selected_plane = None
+    if args.vanishing_point_rectification:
+        plane_candidates = detect_plane_candidates(first_frame)
+        if not plane_candidates:
+            video.close()
+            raise RuntimeError(
+                "Could not find a plausible orthogonal vanishing-point pair. "
+                "Use a frame with clear parallel edges or disable "
+                "--vanishing-point-rectification."
+            )
+        selected_plane = select_plane_candidate(first_frame, plane_candidates)
+        if selected_plane is None:
+            video.close()
+            raise RuntimeError("Vanishing-point plane selection was cancelled.")
+        analysis_image_transform, analysis_frame_size = frame_transform_with_bounds(
+            selected_plane.homography,
+            properties.width,
+            properties.height,
+        )
+        print(
+            "Selected plane rectification: "
+            f"estimated focal length {selected_plane.focal_length_px:.0f}px"
+        )
+
+    analysis_first_frame = (
+        cv2.warpPerspective(
+            first_frame,
+            analysis_image_transform,
+            analysis_frame_size,
+        )
+        if args.vanishing_point_rectification
+        else first_frame
     )
-    detection = detector.detect(first_frame)
+    analysis_width, analysis_height = analysis_frame_size
+    detector = ManualPlateDetector() if args.manual else HoughPlateDetector(
+        min_radius=max(10, min(analysis_width, analysis_height) // 30),
+        max_radius=max(100, min(analysis_width, analysis_height) // 2),
+    )
+    detection = detector.detect(analysis_first_frame)
     if detection is None:
         print("Automatic detection failed; retrying with manual selection.")
-        detection = ManualPlateDetector().detect(first_frame)
+        detection = ManualPlateDetector().detect(analysis_first_frame)
     if detection is None:
         video.close()
         raise RuntimeError("No plate was selected or detected.")
 
     x, y, confidence = detection.x, detection.y, detection.confidence
     tracker = CSRTPlateTracker()
-    box = detector_point_to_tracker_box(detection, first_frame)
-    tracker.initialize(first_frame, box)
+    box = detector_point_to_tracker_box(detection, analysis_first_frame)
+    tracker.initialize(analysis_first_frame, box)
     tracking_detector = HoughPlateDetector(
         min_radius=max(8, int(detection.radius * 0.7)),
         max_radius=max(12, int(detection.radius * 1.3)),
@@ -96,10 +142,12 @@ def main() -> int:
     calibration = CameraCalibration(config.plate_diameter_m)
     trajectory = Trajectory()
     cumulative_camera_matrix = np.eye(3, dtype=np.float32)
-    previous_frame = first_frame
+    previous_frame = analysis_first_frame
     cumulative_matrices: list[np.ndarray] = []
 
-    if detection.ellipse_axes is not None:
+    if args.vanishing_point_rectification:
+        calibration.calibrate_from_rectified_plate(detection.radius)
+    elif detection.ellipse_axes is not None:
         calibration.calibrate_from_ellipse(
             (x, y),
             detection.ellipse_axes[0],
@@ -116,10 +164,19 @@ def main() -> int:
     video.seek(config.start_frame)
     frame_index = config.start_frame
     while frame_index < stop:
-        ok, frame = video.read()
-        if not ok or frame is None:
+        ok, source_frame = video.read()
+        if not ok or source_frame is None:
             break
 
+        frame = (
+            cv2.warpPerspective(
+                source_frame,
+                analysis_image_transform,
+                analysis_frame_size,
+            )
+            if args.vanishing_point_rectification
+            else source_frame
+        )
         motion_status = "reference" if frame_index == config.start_frame else "disabled"
         motion_dx = motion_dy = motion_rotation = float("nan")
         motion_matches = motion_inliers = 0
@@ -157,13 +214,13 @@ def main() -> int:
             tracker_ok, tracker_center, _ = tracker.update(frame)
             half_search = int(
                 math.ceil(
-                    max(3.0 * plate_radius, min(properties.width, properties.height) * 0.12)
+                    max(3.0 * plate_radius, min(analysis_width, analysis_height) * 0.12)
                 )
             )
             roi_x0 = max(0, int(last_center[0] - half_search))
             roi_y0 = max(0, int(last_center[1] - half_search))
-            roi_x1 = min(properties.width, int(last_center[0] + half_search))
-            roi_y1 = min(properties.height, int(last_center[1] + half_search))
+            roi_x1 = min(analysis_width, int(last_center[0] + half_search))
+            roi_y1 = min(analysis_height, int(last_center[1] + half_search))
             crop = frame[roi_y0:roi_y1, roi_x0:roi_x1]
             local = tracking_detector.detect(
                 crop,
@@ -220,16 +277,26 @@ def main() -> int:
 
         raw_x, raw_y = center
         if tracked_ok and np.isfinite(raw_x) and np.isfinite(raw_y):
+            source_point = (
+                cv2.perspectiveTransform(
+                    np.array([[[raw_x, raw_y]]], dtype=np.float32),
+                    np.linalg.inv(analysis_image_transform).astype(np.float32),
+                ).reshape(-1, 2)[0]
+                if args.vanishing_point_rectification
+                else (raw_x, raw_y)
+            )
+            source_x, source_y = map(float, source_point)
             camera_x = float(cumulative_camera_matrix[0, 0] * raw_x + cumulative_camera_matrix[0, 1] * raw_y + cumulative_camera_matrix[0, 2])
             camera_y = float(cumulative_camera_matrix[1, 0] * raw_x + cumulative_camera_matrix[1, 1] * raw_y + cumulative_camera_matrix[1, 2])
         else:
+            source_x = source_y = float("nan")
             camera_x = camera_y = float("nan")
 
         world = calibration.to_world(np.array([[camera_x, camera_y]], dtype=np.float32))
         world_x = float(world[0, 0]) if np.isfinite(world).all() else float("nan")
         world_y = float(world[0, 1]) if np.isfinite(world).all() else float("nan")
         image_center = np.array(
-            [properties.width / 2.0, properties.height / 2.0, 1.0],
+            [analysis_width / 2.0, analysis_height / 2.0, 1.0],
             dtype=np.float32,
         )
         stabilized_image_center = cumulative_camera_matrix @ image_center
@@ -240,8 +307,8 @@ def main() -> int:
             TrajectoryPoint(
                 frame=frame_index,
                 timestamp=frame_index / properties.fps,
-                raw_x=raw_x,
-                raw_y=raw_y,
+                raw_x=source_x,
+                raw_y=source_y,
                 camera_x=camera_x,
                 camera_y=camera_y,
                 world_x=world_x,
@@ -275,11 +342,12 @@ def main() -> int:
     y = analysis["smoothed_y_m"]
 
     csv_path = export_csv(trajectory, analysis, output_dir / "trajectory_analysis.csv")
-    path_title = (
-        "Approximate side-view bar path"
-        if calibration.calibration_method.startswith("ellipse-based")
-        else "Bar Path"
-    )
+    if args.vanishing_point_rectification:
+        path_title = "Vanishing-point rectified bar path"
+    elif calibration.calibration_method.startswith("ellipse-based"):
+        path_title = "Approximate side-view bar path"
+    else:
+        path_title = "Bar Path"
     save_analysis_plots(output_dir, timestamps, x, y, analysis, path_title=path_title)
     pixels_per_meter = calibration.pixels_per_meter
     if pixels_per_meter is None:
@@ -292,6 +360,10 @@ def main() -> int:
         trajectory.array("camera_y"),
         pixels_per_meter,
         config.stabilization_enabled,
+        raw_image_transform=(
+            calibration.image_rectification @ analysis_image_transform
+        ),
+        corrected_image_transform=calibration.image_rectification,
     )
     summary = biomechanics.summary(analysis)
     summary_path = output_dir / "summary.txt"
@@ -319,13 +391,31 @@ def main() -> int:
             "Mean camera-motion inlier ratio: "
             f"{float(np.mean(accepted_ratios)):.3f}"
         )
+    if selected_plane is not None:
+        stabilization_summary.extend(
+            [
+                f"Path calibration: {calibration.calibration_method}",
+                f"Estimated focal length (px): {selected_plane.focal_length_px:.2f}",
+                "Selected vanishing point 1 (px): "
+                f"{selected_plane.vanishing_points[0, 0]:.2f}, "
+                f"{selected_plane.vanishing_points[0, 1]:.2f}",
+                "Selected vanishing point 2 (px): "
+                f"{selected_plane.vanishing_points[1, 0]:.2f}, "
+                f"{selected_plane.vanishing_points[1, 1]:.2f}",
+            ]
+        )
+    else:
+        stabilization_summary.extend(
+            [
+                f"Path calibration: {calibration.calibration_method}",
+                f"Ellipse rectification axis ratio: {calibration.rectification_ratio:.3f}",
+            ]
+        )
     summary_path.write_text(
         "\n".join(
             [
                 *(f"{key}: {value:.6f}" for key, value in sorted(summary.items())),
                 "",
-                f"Path calibration: {calibration.calibration_method}",
-                f"Ellipse rectification axis ratio: {calibration.rectification_ratio:.3f}",
                 *stabilization_summary,
             ]
         ),
@@ -341,9 +431,10 @@ def main() -> int:
     smoothed_reference_path = calibration.to_image(
         np.column_stack((x, y))
     ).astype(np.float32)
+    source_to_analysis = analysis_image_transform
     rectified_frame_transforms, rectified_path_transform, rectified_size = (
         build_rectified_frame_transforms(
-            cumulative_matrices,
+            [matrix @ source_to_analysis for matrix in cumulative_matrices],
             calibration.image_rectification,
             properties.width,
             properties.height,
@@ -372,6 +463,11 @@ def main() -> int:
             smoothed_reference_path[: index + 1].reshape(-1, 1, 2),
             reference_to_frame,
         ).reshape(-1, 2)
+        if args.vanishing_point_rectification:
+            frame_path = cv2.perspectiveTransform(
+                frame_path.reshape(-1, 1, 2),
+                np.linalg.inv(analysis_image_transform).astype(np.float32),
+            ).reshape(-1, 2)
         center = tuple(frame_path[-1])
         annotated_frame = draw_trajectory(frame, frame_path, center)
         cv2.putText(
@@ -414,9 +510,13 @@ def main() -> int:
             tuple(rectified_path[-1]),
         )
         rectified_label = (
-            "Approximate ellipse-rectified view"
-            if calibration.calibration_method.startswith("ellipse-based")
-            else "Camera-stabilized view; no ellipse correction"
+            "Vanishing-point plane-rectified view"
+            if args.vanishing_point_rectification
+            else (
+                "Approximate ellipse-rectified view"
+                if calibration.calibration_method.startswith("ellipse-based")
+                else "Camera-stabilized view; no ellipse correction"
+            )
         )
         cv2.putText(
             rectified_frame,

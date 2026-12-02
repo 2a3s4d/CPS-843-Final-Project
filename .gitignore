@@ -23,3 +23,9 @@ output/
 *.webm
 *.flv
 *.3gp
+*.mts
+*.m2ts
+*.mxf
+*.vob
+*.ogv
+*.divx
