@@ -2,7 +2,6 @@
 
 import numpy as np
 from scipy.ndimage import median_filter
-from scipy.signal import savgol_filter
 
 
 class Biomechanics:
@@ -10,7 +9,7 @@ class Biomechanics:
         self,
         fps: float,
         mass_kg: float = 20.0,
-        smoothing_window: int = 13,
+        smoothing_window: int = 29,
     ) -> None:
         if fps <= 0:
             raise ValueError("Frame rate must be positive.")
@@ -22,11 +21,27 @@ class Biomechanics:
         self.mass_kg = mass_kg
         self.smoothing_window = smoothing_window
 
-    def analyze(self, x: np.ndarray, y: np.ndarray) -> dict[str, np.ndarray]:
+    def analyze(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+        confidence: np.ndarray | None = None,
+    ) -> dict[str, np.ndarray]:
         x = np.asarray(x, dtype=float)
         y = np.asarray(y, dtype=float)
         if x.ndim != 1 or y.ndim != 1 or len(x) != len(y):
             raise ValueError("x and y must be one-dimensional arrays of equal length.")
+        if confidence is None:
+            confidence = np.ones(len(x), dtype=float)
+        else:
+            confidence = np.asarray(confidence, dtype=float)
+            if confidence.ndim != 1 or len(confidence) != len(x):
+                raise ValueError("confidence must be a one-dimensional array matching x and y.")
+            confidence = np.clip(
+                np.nan_to_num(confidence, nan=0.0, posinf=0.0, neginf=0.0),
+                0.0,
+                1.0,
+            )
 
         if len(x) == 0:
             empty = np.array([], dtype=float)
@@ -42,30 +57,22 @@ class Biomechanics:
                 )
             }
 
-        def interpolate_missing(values: np.ndarray) -> np.ndarray:
-            valid = np.isfinite(values)
-            if not valid.any():
-                raise ValueError("At least one valid calibrated position is required.")
-            indices = np.arange(len(values))
-            return np.interp(indices, indices[valid], values[valid])
+        valid = np.isfinite(x) & np.isfinite(y)
+        if not valid.any():
+            raise ValueError("At least one valid calibrated position is required.")
 
-        x = interpolate_missing(x)
-        y = interpolate_missing(y)
-
-        if len(x) >= 5:
-            window = min(self.smoothing_window, len(x) if len(x) % 2 else len(x) - 1)
-            if window % 2 == 0:
-                window -= 1
-            polyorder = min(3, window - 1)
-            filtered_x = median_filter(x, size=3, mode="nearest")
-            filtered_y = median_filter(y, size=3, mode="nearest")
-            smooth_x = savgol_filter(filtered_x, window, polyorder)
-            smooth_y = savgol_filter(filtered_y, window, polyorder)
-            vx = savgol_filter(filtered_x, window, polyorder, deriv=1, delta=self.dt)
-            vy = savgol_filter(filtered_y, window, polyorder, deriv=1, delta=self.dt)
-            ax = savgol_filter(filtered_x, window, polyorder, deriv=2, delta=self.dt)
-            ay = savgol_filter(filtered_y, window, polyorder, deriv=2, delta=self.dt)
+        if len(x) >= 3:
+            smooth_x, smooth_y, vx, vy, ax, ay = self._smooth_offline(
+                x,
+                y,
+                confidence,
+                self.smoothing_window,
+                self.dt,
+            )
         else:
+            indices = np.arange(len(x))
+            x = np.interp(indices, indices[valid], x[valid])
+            y = np.interp(indices, indices[valid], y[valid])
             smooth_x, smooth_y = x.copy(), y.copy()
             if len(x) == 1:
                 vx = vy = ax = ay = np.zeros(1, dtype=float)
@@ -113,6 +120,110 @@ class Biomechanics:
             ),
             "net_vertical_energy_kWh": cumulative_energy_kwh(net_vertical_power_w),
         }
+
+    @staticmethod
+    def _smooth_offline(
+        x: np.ndarray,
+        y: np.ndarray,
+        confidence: np.ndarray,
+        window: int,
+        dt: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        indices = np.arange(len(x))
+        valid = np.isfinite(x) & np.isfinite(y)
+        filled_x = np.interp(indices, indices[valid], x[valid])
+        filled_y = np.interp(indices, indices[valid], y[valid])
+
+        # Reject isolated localization jumps before fitting each two-sided window.
+        residual_x = filled_x - median_filter(filled_x, size=5, mode="nearest")
+        residual_y = filled_y - median_filter(filled_y, size=5, mode="nearest")
+        residual_magnitude = np.hypot(residual_x, residual_y)
+        valid_residuals = residual_magnitude[valid]
+        residual_center = float(np.median(valid_residuals))
+        residual_scale = 1.4826 * float(
+            np.median(np.abs(valid_residuals - residual_center))
+        )
+        outlier_limit = max(0.05, residual_center + 6.0 * residual_scale)
+        outliers = valid & (residual_magnitude > outlier_limit)
+
+        measurement_weights = np.where(
+            valid & ~outliers,
+            np.maximum(confidence, 0.05) ** 2,
+            0.0,
+        )
+        # Interpolated samples bridge short gaps but are deliberately weak evidence.
+        measurement_weights[~valid] = 0.01
+
+        window = max(3, min(window, len(x)))
+        if window % 2 == 0:
+            window -= 1
+        half_window = window // 2
+        smoothed_x = np.empty_like(filled_x)
+        smoothed_y = np.empty_like(filled_y)
+        vx = np.empty_like(filled_x)
+        vy = np.empty_like(filled_y)
+        ax = np.empty_like(filled_x)
+        ay = np.empty_like(filled_y)
+
+        for index in range(len(x)):
+            start = max(0, index - half_window)
+            stop = min(len(x), index + half_window + 1)
+            local_indices = np.arange(start, stop)
+            time_offsets = (local_indices - index) * dt
+            time_scale = max(float(np.max(np.abs(time_offsets))), dt)
+            normalized_time = time_offsets / time_scale
+            degree = min(2, len(local_indices) - 1)
+            design = np.column_stack(
+                [normalized_time**order for order in range(degree + 1)]
+            )
+            weights = measurement_weights[start:stop].copy()
+            robust_weights = np.ones_like(weights)
+            local_x = filled_x[start:stop]
+            local_y = filled_y[start:stop]
+
+            coefficients_x = coefficients_y = None
+            for _ in range(3):
+                combined_weights = weights * robust_weights
+                root_weights = np.sqrt(combined_weights)
+                coefficients_x = np.linalg.lstsq(
+                    design * root_weights[:, None],
+                    local_x * root_weights,
+                    rcond=None,
+                )[0]
+                coefficients_y = np.linalg.lstsq(
+                    design * root_weights[:, None],
+                    local_y * root_weights,
+                    rcond=None,
+                )[0]
+                residuals = np.hypot(
+                    design @ coefficients_x - local_x,
+                    design @ coefficients_y - local_y,
+                )
+                observed = weights > 0.02
+                if not observed.any():
+                    break
+                center_residual = float(np.median(residuals[observed]))
+                scale = 1.4826 * float(
+                    np.median(np.abs(residuals[observed] - center_residual))
+                )
+                cutoff = max(0.004, center_residual + 1.5 * scale)
+                robust_weights = np.minimum(
+                    1.0,
+                    cutoff / np.maximum(residuals, 1e-12),
+                )
+
+            smoothed_x[index] = coefficients_x[0]
+            smoothed_y[index] = coefficients_y[0]
+            vx[index] = coefficients_x[1] / time_scale if degree >= 1 else 0.0
+            vy[index] = coefficients_y[1] / time_scale if degree >= 1 else 0.0
+            ax[index] = (
+                2.0 * coefficients_x[2] / time_scale**2 if degree >= 2 else 0.0
+            )
+            ay[index] = (
+                2.0 * coefficients_y[2] / time_scale**2 if degree >= 2 else 0.0
+            )
+
+        return smoothed_x, smoothed_y, vx, vy, ax, ay
 
     @staticmethod
     def summary(results: dict[str, np.ndarray]) -> dict[str, float]:

@@ -47,11 +47,16 @@ class CameraStabilizer:
         current: np.ndarray,
         exclude_center: tuple[float, float] | None = None,
         exclude_radius: float | None = None,
+        current_exclude_center: tuple[float, float] | None = None,
     ) -> CameraMotionEstimate:
         previous_gray = cv2.cvtColor(previous, cv2.COLOR_BGR2GRAY)
         current_gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
         previous_mask = self._feature_mask(previous, exclude_center, exclude_radius)
-        current_mask = self._feature_mask(current, exclude_center, exclude_radius)
+        current_mask = self._feature_mask(
+            current,
+            current_exclude_center if current_exclude_center is not None else exclude_center,
+            exclude_radius,
+        )
         kp1, des1 = self.orb.detectAndCompute(previous_gray, previous_mask)
         kp2, des2 = self.orb.detectAndCompute(current_gray, current_mask)
         if des1 is None or des2 is None or len(kp1) < 8 or len(kp2) < 8:
@@ -76,7 +81,38 @@ class CameraStabilizer:
             return CameraMotionEstimate(None, len(matches), inliers, "transform-failed")
         if inliers < 6 or inlier_ratio < 0.2:
             return CameraMotionEstimate(None, len(matches), inliers, "weak-consensus")
+
+        inlier_indices = inlier_mask.reshape(-1).astype(bool)
+        source_inliers = src.reshape(-1, 2)[inlier_indices]
+        destination_inliers = dst.reshape(-1, 2)[inlier_indices]
+        if min(
+            self._spatial_coverage(source_inliers, previous.shape[:2]),
+            self._spatial_coverage(destination_inliers, current.shape[:2]),
+        ) < 0.02:
+            return CameraMotionEstimate(
+                None, len(matches), inliers, "weak-spatial-coverage"
+            )
+
+        projected = cv2.transform(
+            source_inliers.reshape(-1, 1, 2), transform
+        ).reshape(-1, 2)
+        reprojection_errors = np.linalg.norm(
+            projected - destination_inliers, axis=1
+        )
+        if (
+            float(np.median(reprojection_errors)) > 1.5
+            or float(np.percentile(reprojection_errors, 90)) > 2.5
+        ):
+            return CameraMotionEstimate(
+                None, len(matches), inliers, "high-reprojection-error"
+            )
         return CameraMotionEstimate(transform, len(matches), inliers, "applied")
+
+    @staticmethod
+    def _spatial_coverage(points: np.ndarray, frame_shape: tuple[int, ...]) -> float:
+        hull = cv2.convexHull(np.asarray(points, dtype=np.float32).reshape(-1, 1, 2))
+        frame_area = frame_shape[0] * frame_shape[1]
+        return float(cv2.contourArea(hull)) / frame_area if frame_area else 0.0
 
     def cumulative_transform(self, transform: np.ndarray | None) -> np.ndarray:
         if transform is None:

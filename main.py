@@ -7,7 +7,12 @@ import cv2
 import numpy as np
 
 from barbell_detector import HoughPlateDetector, ManualPlateDetector, PlateDetection
-from barbell_tracker import CSRTPlateTracker, detector_point_to_tracker_box
+from barbell_tracker import (
+    CSRTPlateTracker,
+    KLTPlateTracker,
+    detector_point_to_tracker_box,
+    is_motion_consistent,
+)
 from biomechanics import Biomechanics
 from camera_calibration import CameraCalibration
 from camera_stabilization import CameraStabilizer
@@ -22,28 +27,145 @@ from visualization import (
     save_camera_stabilization_plot,
 )
 
+MIN_CANDIDATE_CONFIDENCE = 0.7
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Advanced barbell tracking and biomechanical analysis")
+    default_smoothing_window = ProcessingConfig().smoothing_window
     parser.add_argument("video", help="Input video (.mp4, .avi, or .mov)")
     parser.add_argument("-o", "--output", default="output", help="Output directory")
     parser.add_argument("--mass", type=float, default=20.0, help="Total barbell mass in kg")
     parser.add_argument("--plate-diameter", type=float, default=0.45, help="Plate diameter in meters")
     parser.add_argument("--manual", action="store_true", help="Manually select the plate")
+    parser.add_argument(
+        "--select-candidate",
+        action="store_true",
+        help="Choose a detected circle or ellipse before tracking",
+    )
+    parser.add_argument(
+        "--tracker",
+        choices=("csrt", "klt"),
+        default="csrt",
+        help="Plate tracker to use (default: csrt)",
+    )
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--end-frame", type=int)
     parser.add_argument(
         "--smoothing-window",
         type=int,
-        default=13,
-        help="Odd smoothing window in frames (default: 13)",
+        default=default_smoothing_window,
+        help=f"Odd smoothing window in frames (default: {default_smoothing_window})",
     )
     parser.add_argument("--no-stabilization", action="store_true")
     return parser.parse_args()
 
 
+def choose_plate_candidate(
+    frame: np.ndarray,
+    candidates: list[PlateDetection],
+) -> PlateDetection | None:
+    """Show ranked plate candidates and let the user choose one for initialization."""
+    candidates = [
+        candidate
+        for candidate in candidates
+        if candidate.confidence >= MIN_CANDIDATE_CONFIDENCE
+    ]
+    if not candidates:
+        return None
+
+    window = "Choose plate candidate"
+    height, width = frame.shape[:2]
+    scale = min(1.0, 1100.0 / width, 800.0 / height)
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    selected_index = 0
+    try:
+        while True:
+            preview = frame.copy()
+            for index, detection in enumerate(candidates):
+                if index == selected_index:
+                    color = (0, 255, 0)
+                    center = (int(round(detection.x)), int(round(detection.y)))
+                    if detection.ellipse_axes is None:
+                        cv2.circle(
+                            preview,
+                            center,
+                            max(1, int(round(detection.radius))),
+                            color,
+                            2,
+                        )
+                    else:
+                        axes = tuple(
+                            max(1, int(round(axis / 2.0)))
+                            for axis in detection.ellipse_axes
+                        )
+                        cv2.ellipse(
+                            preview,
+                            center,
+                            axes,
+                            detection.ellipse_angle_degrees,
+                            0,
+                            360,
+                            color,
+                            2,
+                        )
+                    cv2.circle(preview, center, 4, color, -1)
+                    cv2.putText(
+                        preview,
+                        str(index + 1),
+                        (center[0] + 8, center[1] - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        color,
+                        2,
+                        cv2.LINE_AA,
+                    )
+
+            current = candidates[selected_index]
+            instructions = (
+                f"Candidate {selected_index + 1}/{len(candidates)} "
+                f"(confidence {current.confidence:.2f})  "
+                "A/D or arrows: change  Enter: select  Esc: cancel"
+            )
+            cv2.putText(
+                preview,
+                instructions,
+                (12, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (255, 255, 255),
+                3,
+                cv2.LINE_AA,
+            )
+
+            display = (
+                cv2.resize(
+                    preview,
+                    (int(round(width * scale)), int(round(height * scale))),
+                )
+                if scale < 1.0
+                else preview
+            )
+            cv2.imshow(window, display)
+            key = cv2.waitKeyEx(0)
+            if key in (13, 10):
+                return candidates[selected_index]
+            if key == 27:
+                return None
+            if key in (ord("a"), ord("A"), 2424832):
+                selected_index = (selected_index - 1) % len(candidates)
+            elif key in (ord("d"), ord("D"), 2555904):
+                selected_index = (selected_index + 1) % len(candidates)
+    finally:
+        cv2.destroyWindow(window)
+
+
 def main() -> int:
     args = parse_args()
+    tracker_class = {
+        "csrt": CSRTPlateTracker,
+        "klt": KLTPlateTracker,
+    }[args.tracker]
     config = ProcessingConfig(
         plate_diameter_m=args.plate_diameter,
         barbell_mass_kg=args.mass,
@@ -70,7 +192,21 @@ def main() -> int:
         min_radius=max(10, min(properties.width, properties.height) // 30),
         max_radius=max(100, min(properties.width, properties.height) // 2),
     )
-    detection = detector.detect(first_frame)
+    if args.select_candidate and not args.manual:
+        candidates = detector.detect_candidates(first_frame)
+        if any(
+            candidate.confidence >= MIN_CANDIDATE_CONFIDENCE
+            for candidate in candidates
+        ):
+            detection = choose_plate_candidate(first_frame, candidates)
+            if detection is None:
+                video.close()
+                raise RuntimeError("Initial plate candidate selection was cancelled.")
+            detection = detector.with_hub_center(first_frame, detection)
+        else:
+            detection = None
+    else:
+        detection = detector.detect(first_frame)
     if detection is None:
         print("Automatic detection failed; retrying with manual selection.")
         detection = ManualPlateDetector().detect(first_frame)
@@ -78,8 +214,9 @@ def main() -> int:
         video.close()
         raise RuntimeError("No plate was selected or detected.")
 
-    x, y, confidence = detection.x, detection.y, detection.confidence
-    tracker = CSRTPlateTracker()
+    x, y = detection.hub_center or (detection.x, detection.y)
+    confidence = detection.confidence
+    tracker = tracker_class()
     box = detector_point_to_tracker_box(detection, first_frame)
     tracker.initialize(first_frame, box)
     tracking_detector = HoughPlateDetector(
@@ -101,15 +238,27 @@ def main() -> int:
 
     if detection.ellipse_axes is not None:
         calibration.calibrate_from_ellipse(
-            (x, y),
+            (detection.x, detection.y),
             detection.ellipse_axes[0],
             detection.ellipse_axes[1],
             detection.ellipse_angle_degrees,
         )
     else:
         calibration.calibrate_from_plate(detection.radius)
-    max_step_px = max(40.0, calibration.pixels_per_meter * 4.0 / properties.fps)
+    if calibration.pixels_per_meter is None:
+        raise RuntimeError("The plate-based camera scale was not initialized.")
+    pixels_per_meter = calibration.pixels_per_meter
+    max_step_px = max(40.0, pixels_per_meter * 4.0 / properties.fps)
     last_center = (x, y)
+    previous_center: tuple[float, float] | None = None
+    previous_center_frame: int | None = None
+    last_motion_center = (x, y)
+    last_motion_frame = config.start_frame
+    previous_frame_plate_center = (x, y)
+    tracker_center_offset = (
+        x - detection.x,
+        y - detection.y,
+    )
     plate_radius = detection.radius
 
     stop = config.end_frame if config.end_frame is not None else properties.frame_count
@@ -124,12 +273,154 @@ def main() -> int:
         motion_dx = motion_dy = motion_rotation = float("nan")
         motion_matches = motion_inliers = 0
         motion_inlier_ratio = float("nan")
+
+        tracked_ok = frame_index == config.start_frame
+        center = (x, y) if tracked_ok else (float("nan"), float("nan"))
+        point_confidence = confidence if tracked_ok else 0.0
+        current_exclusion_center = (x, y)
+        if frame_index > config.start_frame:
+            tracker_ok, tracker_center, _ = tracker.update(frame)
+            predicted_center = last_center
+            motion_gap = frame_index - last_motion_frame
+            if motion_gap <= 3:
+                predicted_center = last_motion_center
+                if previous_center is not None and previous_center_frame is not None:
+                    history_interval = last_motion_frame - previous_center_frame
+                    if history_interval > 0:
+                        velocity_x = (
+                            last_motion_center[0] - previous_center[0]
+                        ) / history_interval
+                        velocity_y = (
+                            last_motion_center[1] - previous_center[1]
+                        ) / history_interval
+                        velocity = float(np.hypot(velocity_x, velocity_y))
+                        if velocity <= max_step_px:
+                            predicted_center = (
+                                last_motion_center[0] + velocity_x * motion_gap,
+                                last_motion_center[1] + velocity_y * motion_gap,
+                            )
+            predicted_center = (
+                float(np.clip(predicted_center[0], 0, properties.width - 1)),
+                float(np.clip(predicted_center[1], 0, properties.height - 1)),
+            )
+            half_search = int(
+                math.ceil(
+                    max(3.0 * plate_radius, min(properties.width, properties.height) * 0.12)
+                )
+            )
+            roi_x0 = max(0, int(predicted_center[0] - half_search))
+            roi_y0 = max(0, int(predicted_center[1] - half_search))
+            roi_x1 = min(properties.width, int(predicted_center[0] + half_search))
+            roi_y1 = min(properties.height, int(predicted_center[1] + half_search))
+            crop = frame[roi_y0:roi_y1, roi_x0:roi_x1]
+            local = tracking_detector.detect(
+                crop,
+                expected_center=(
+                    predicted_center[0] - roi_x0,
+                    predicted_center[1] - roi_y0,
+                ),
+            )
+
+            candidate = None
+            if local is not None:
+                hub_center = (
+                    (
+                        local.hub_center[0] + roi_x0,
+                        local.hub_center[1] + roi_y0,
+                    )
+                    if local.hub_center is not None
+                    else None
+                )
+                candidate = PlateDetection(
+                    local.x + roi_x0,
+                    local.y + roi_y0,
+                    local.radius,
+                    local.confidence,
+                    local.ellipse_axes,
+                    local.ellipse_angle_degrees,
+                    hub_center,
+                )
+            if candidate is None and frame_index % 10 == 0:
+                candidate = tracking_detector.detect(
+                    frame,
+                    expected_center=predicted_center,
+                )
+
+            if candidate is not None:
+                candidate_center = candidate.hub_center or (candidate.x, candidate.y)
+                step = np.hypot(
+                    candidate_center[0] - last_center[0],
+                    candidate_center[1] - last_center[1],
+                )
+                adjusted_tracker_center = (
+                    tracker_center[0] + tracker_center_offset[0],
+                    tracker_center[1] + tracker_center_offset[1],
+                )
+                tracker_agreement = (
+                    not tracker_ok
+                    or np.hypot(
+                        candidate_center[0] - adjusted_tracker_center[0],
+                        candidate_center[1] - adjusted_tracker_center[1],
+                    )
+                    <= max(30.0, plate_radius * 0.4)
+                )
+                candidate_motion_consistent = is_motion_consistent(
+                    candidate_center,
+                    predicted_center,
+                    plate_radius,
+                    pixels_per_meter,
+                    properties.fps,
+                    min(max(1, motion_gap), 3),
+                )
+                if (
+                    candidate.confidence >= 0.2
+                    and step
+                    <= max_step_px * (0.35 + 0.65 * candidate.confidence)
+                    and tracker_agreement
+                    and candidate_motion_consistent
+                ):
+                    center = candidate_center
+                    point_confidence = candidate.confidence
+                    tracked_ok = True
+                    plate_radius = candidate.radius
+                    tracker_center_offset = (
+                        center[0] - candidate.x,
+                        center[1] - candidate.y,
+                    )
+                    tracker = tracker_class()
+                    tracker.initialize(frame, detector_point_to_tracker_box(candidate, frame))
+
+            if not tracked_ok and tracker_ok:
+                adjusted_tracker_center = (
+                    tracker_center[0] + tracker_center_offset[0],
+                    tracker_center[1] + tracker_center_offset[1],
+                )
+                tracker_step = np.hypot(
+                    adjusted_tracker_center[0] - last_center[0],
+                    adjusted_tracker_center[1] - last_center[1],
+                )
+                if tracker_step <= max_step_px:
+                    center = adjusted_tracker_center
+                    point_confidence = 0.25
+                    tracked_ok = True
+
+            current_exclusion_center = (
+                center if tracked_ok else predicted_center
+            )
+            if tracked_ok:
+                previous_center = last_motion_center
+                previous_center_frame = last_motion_frame
+                last_motion_center = center
+                last_motion_frame = frame_index
+                last_center = center
+
         if frame_index > config.start_frame and config.stabilization_enabled:
             motion = stabilizer.estimate_transform(
                 previous_frame,
                 frame,
-                exclude_center=last_center,
+                exclude_center=previous_frame_plate_center,
                 exclude_radius=plate_radius * 2.5,
+                current_exclude_center=current_exclusion_center,
             )
             motion_status = motion.status
             motion_matches = motion.matches
@@ -148,75 +439,8 @@ def main() -> int:
                     )
                 )
         previous_frame = frame
+        previous_frame_plate_center = current_exclusion_center
         cumulative_matrices.append(cumulative_camera_matrix.copy())
-
-        tracked_ok = frame_index == config.start_frame
-        center = (x, y) if tracked_ok else (float("nan"), float("nan"))
-        point_confidence = confidence if tracked_ok else 0.0
-        if frame_index > config.start_frame:
-            tracker_ok, tracker_center, _ = tracker.update(frame)
-            half_search = int(
-                math.ceil(
-                    max(3.0 * plate_radius, min(properties.width, properties.height) * 0.12)
-                )
-            )
-            roi_x0 = max(0, int(last_center[0] - half_search))
-            roi_y0 = max(0, int(last_center[1] - half_search))
-            roi_x1 = min(properties.width, int(last_center[0] + half_search))
-            roi_y1 = min(properties.height, int(last_center[1] + half_search))
-            crop = frame[roi_y0:roi_y1, roi_x0:roi_x1]
-            local = tracking_detector.detect(
-                crop,
-                expected_center=(last_center[0] - roi_x0, last_center[1] - roi_y0),
-            )
-
-            candidate = None
-            if local is not None:
-                candidate = PlateDetection(
-                    local.x + roi_x0,
-                    local.y + roi_y0,
-                    local.radius,
-                    local.confidence,
-                    local.ellipse_axes,
-                    local.ellipse_angle_degrees,
-                )
-            if candidate is None and frame_index % 10 == 0:
-                candidate = tracking_detector.detect(frame, expected_center=last_center)
-
-            if candidate is not None:
-                step = np.hypot(candidate.x - last_center[0], candidate.y - last_center[1])
-                tracker_agreement = (
-                    not tracker_ok
-                    or np.hypot(
-                        candidate.x - tracker_center[0],
-                        candidate.y - tracker_center[1],
-                    )
-                    <= max(30.0, plate_radius * 0.4)
-                )
-                if (
-                    candidate.confidence >= 0.1
-                    and step <= max_step_px
-                    and tracker_agreement
-                ):
-                    center = (candidate.x, candidate.y)
-                    point_confidence = candidate.confidence
-                    tracked_ok = True
-                    plate_radius = candidate.radius
-                    tracker = CSRTPlateTracker()
-                    tracker.initialize(frame, detector_point_to_tracker_box(candidate, frame))
-
-            if not tracked_ok and tracker_ok:
-                tracker_step = np.hypot(
-                    tracker_center[0] - last_center[0],
-                    tracker_center[1] - last_center[1],
-                )
-                if tracker_step <= max_step_px:
-                    center = tracker_center
-                    point_confidence = 0.25
-                    tracked_ok = True
-
-            if tracked_ok:
-                last_center = center
 
         raw_x, raw_y = center
         if tracked_ok and np.isfinite(raw_x) and np.isfinite(raw_y):
@@ -270,6 +494,7 @@ def main() -> int:
     analysis = biomechanics.analyze(
         trajectory.array("world_x"),
         trajectory.array("world_y"),
+        trajectory.array("confidence"),
     )
     x = analysis["smoothed_x_m"]
     y = analysis["smoothed_y_m"]
