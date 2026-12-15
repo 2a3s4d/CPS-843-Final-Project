@@ -39,7 +39,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--plate-diameter", type=float, default=0.45, help="Plate diameter in meters")
     parser.add_argument("--manual", action="store_true", help="Manually select the plate")
     parser.add_argument(
-        "--select-candidate",
+        "--no-select-candidate",
         action="store_true",
         help="Choose a detected circle or ellipse before tracking",
     )
@@ -192,7 +192,7 @@ def main() -> int:
         min_radius=max(10, min(properties.width, properties.height) // 30),
         max_radius=max(100, min(properties.width, properties.height) // 2),
     )
-    if args.select_candidate and not args.manual:
+    if not args.no_select_candidate and not args.manual:
         candidates = detector.detect_candidates(first_frame)
         if any(
             candidate.confidence >= MIN_CANDIDATE_CONFIDENCE
