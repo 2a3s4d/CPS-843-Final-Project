@@ -281,12 +281,15 @@ class HoughPlateDetector(PlateDetector):
             np.array([179, 255, 255], dtype=np.uint8),
         )
         plate_color_masks = [
-            cv2.inRange(hsv, np.array([30, 60, 30], dtype=np.uint8), np.array([95, 255, 255], dtype=np.uint8)),
             cv2.bitwise_or(
                 cv2.inRange(hsv, np.array([0, 60, 30], dtype=np.uint8), np.array([12, 255, 255], dtype=np.uint8)),
                 cv2.inRange(hsv, np.array([168, 60, 30], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8)),
             ),
             cv2.inRange(hsv, np.array([90, 60, 30], dtype=np.uint8), np.array([135, 255, 255], dtype=np.uint8)),
+            cv2.inRange(hsv, np.array([20, 60, 30], dtype=np.uint8), np.array([35, 255, 255], dtype=np.uint8)),
+            cv2.inRange(hsv, np.array([36, 60, 30], dtype=np.uint8), np.array([89, 255, 255], dtype=np.uint8)),
+            cv2.inRange(hsv, np.array([0, 0, 150], dtype=np.uint8), np.array([179, 59, 255], dtype=np.uint8)),
+            cv2.inRange(hsv, np.array([0, 0, 0], dtype=np.uint8), np.array([179, 255, 60], dtype=np.uint8)),
         ]
 
         height, width = gray.shape

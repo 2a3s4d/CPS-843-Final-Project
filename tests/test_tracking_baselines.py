@@ -18,6 +18,32 @@ from visualization import build_rectified_frame_transforms
 
 
 class PlateDetectorTests(unittest.TestCase):
+    def test_detects_plates_in_all_supported_colors(self) -> None:
+        plate_colors = (
+            (0, 0, 255),  # Red
+            (255, 0, 0),  # Blue
+            (0, 255, 255),  # Yellow
+            (0, 255, 0),  # Green
+            (255, 255, 255),  # White
+            (0, 0, 0),  # Black
+        )
+
+        for color in plate_colors:
+            with self.subTest(color=color):
+                frame = np.full((320, 320, 3), 110, dtype=np.uint8)
+                cv2.ellipse(frame, (160, 160), (45, 32), 15, 0, 360, color, -1)
+
+                candidates = HoughPlateDetector(15, 100).detect_candidates(
+                    frame, expected_center=(160, 160)
+                )
+
+                self.assertTrue(
+                    any(
+                        np.hypot(candidate.x - 160, candidate.y - 160) < 10
+                        for candidate in candidates
+                    )
+                )
+
     def test_detects_oblique_colored_plate_instead_of_floor_distractor(self) -> None:
         frame = np.full((832, 464, 3), 110, dtype=np.uint8)
         cv2.ellipse(frame, (98, 490), (45, 32), 15, 0, 360, (35, 210, 35), -1)
