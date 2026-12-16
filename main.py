@@ -16,7 +16,7 @@ from barbell_tracker import (
 from biomechanics import Biomechanics
 from camera_calibration import CameraCalibration
 from camera_stabilization import CameraStabilizer
-from config import ProcessingConfig
+from config import ProcessingConfig, smoothing_window_for_fps
 from data_export import AnnotatedVideoWriter, export_csv
 from trajectory import Trajectory, TrajectoryPoint
 from video_processor import VideoProcessor
@@ -32,7 +32,6 @@ MIN_CANDIDATE_CONFIDENCE = 0.7
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Advanced barbell tracking and biomechanical analysis")
-    default_smoothing_window = ProcessingConfig().smoothing_window
     parser.add_argument("video", help="Input video (.mp4, .avi, or .mov)")
     parser.add_argument("-o", "--output", default="output", help="Output directory")
     parser.add_argument("--mass", type=float, default=20.0, help="Total barbell mass in kg")
@@ -54,11 +53,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--smoothing-window",
         type=int,
-        default=default_smoothing_window,
-        help=f"Odd smoothing window in frames (default: {default_smoothing_window})",
+        help="Odd smoothing window in frames (default: about 0.5 seconds, minimum 17)",
     )
     parser.add_argument("--no-stabilization", action="store_true")
     return parser.parse_args()
+
+
+def build_output_directory(
+    video_path: str | Path,
+    output_root: str | Path,
+    tracker: str,
+    smoothing_window: int,
+    stabilization_enabled: bool,
+) -> Path:
+    directory_name = f"{Path(video_path).stem}-{tracker}-s-{smoothing_window}"
+    if not stabilization_enabled:
+        directory_name += "-no-stabilization"
+    return Path(output_root) / directory_name
 
 
 def choose_plate_candidate(
@@ -166,17 +177,22 @@ def main() -> int:
         "csrt": CSRTPlateTracker,
         "klt": KLTPlateTracker,
     }[args.tracker]
+    video = VideoProcessor(args.video)
+    properties = video.properties
+    smoothing_window = (
+        args.smoothing_window
+        if args.smoothing_window is not None
+        else smoothing_window_for_fps(properties.fps)
+    )
     config = ProcessingConfig(
         plate_diameter_m=args.plate_diameter,
         barbell_mass_kg=args.mass,
-        smoothing_window=args.smoothing_window,
+        smoothing_window=smoothing_window,
         start_frame=args.start_frame,
         end_frame=args.end_frame,
         stabilization_enabled=not args.no_stabilization,
     )
 
-    video = VideoProcessor(args.video)
-    properties = video.properties
     print(
         f"Video: {properties.width}x{properties.height}, "
         f"{properties.fps:.2f} FPS, {properties.frame_count} frames"
@@ -224,7 +240,13 @@ def main() -> int:
         max_radius=max(12, int(detection.radius * 1.3)),
     )
 
-    output_dir = Path(args.output + "/" + str.split(str.split(args.video, ".")[0], "\\")[-1])
+    output_dir = build_output_directory(
+        args.video,
+        args.output,
+        args.tracker,
+        smoothing_window,
+        config.stabilization_enabled,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     annotated_path = output_dir / "annotated.mp4"
     rectified_annotated_path = output_dir / "annotated_rectified.mp4"
@@ -489,7 +511,7 @@ def main() -> int:
     biomechanics = Biomechanics(
         properties.fps,
         config.barbell_mass_kg,
-        config.smoothing_window,
+        smoothing_window,
     )
     analysis = biomechanics.analyze(
         trajectory.array("world_x"),

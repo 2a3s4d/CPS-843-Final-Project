@@ -3,18 +3,22 @@
 import numpy as np
 from scipy.ndimage import median_filter
 
+from config import smoothing_window_for_fps
+
 
 class Biomechanics:
     def __init__(
         self,
         fps: float,
         mass_kg: float = 20.0,
-        smoothing_window: int = 29,
+        smoothing_window: int | None = None,
     ) -> None:
         if fps <= 0:
             raise ValueError("Frame rate must be positive.")
         if mass_kg <= 0:
             raise ValueError("Barbell mass must be positive.")
+        if smoothing_window is None:
+            smoothing_window = smoothing_window_for_fps(fps)
         if smoothing_window < 3:
             raise ValueError("Smoothing window must be at least 3 frames.")
         self.dt = 1.0 / fps

@@ -26,7 +26,15 @@ py -m pip install -r requirements.txt
 py main.py "path\to\lift.mp4" --manual --mass 100 --tracker csrt
 ```
 
-Choose `--tracker csrt` or `--tracker klt`; CSRT is the default. Add `--select-candidate` to inspect the initial circle/ellipse detections and choose which plate to track with A/D or the arrow keys, then press Enter. Candidates below 0.70 confidence are hidden; if none meet the threshold, the app falls back to manual selection. Escape cancels. KLT follows corner features inside the initial plate region and may follow a rim or nearby detail instead of the hub in oblique or visually cluttered shots. Compare the annotated video with the desired plate center; for clips such as `IMG_1718.mov`, prefer CSRT if KLT drifts. Use `--no-stabilization` to disable camera compensation. Use `--start-frame` and `--end-frame` to select a range. The smoothing window defaults to the value in `ProcessingConfig` (29 frames in the current settings) and can be adjusted with `--smoothing-window` (use an odd number).
+To run both CSRT and KLT on every MP4, MOV, or AVI in `Videos\`, using the first numeric value in each filename as the mass, run:
+
+```powershell
+.\run_all_videos.ps1
+```
+
+Each run completes (including manual plate selection) before the next starts. Videos without a numeric value in their filename are skipped.
+
+Choose `--tracker csrt` or `--tracker klt`; CSRT is the default. Add `--select-candidate` to inspect the initial circle/ellipse detections and choose which plate to track with A/D or the arrow keys, then press Enter. Candidates below 0.70 confidence are hidden; if none meet the threshold, the app falls back to manual selection. Escape cancels. KLT follows corner features inside the initial plate region and may follow a rim or nearby detail instead of the hub in oblique or visually cluttered shots. Compare the annotated video with the desired plate center; for clips such as `IMG_1718.mov`, prefer CSRT if KLT drifts. Use `--no-stabilization` to disable camera compensation. Use `--start-frame` and `--end-frame` to select a range. The smoothing window defaults to an odd window of about half a second based on the video's frame rate (29 frames at 60 FPS and 17 at 30 FPS) and can be adjusted with `--smoothing-window`.
 
 Run the focused detector and stabilization tests with `py -m unittest discover -s tests`.
 
@@ -37,7 +45,7 @@ Run the focused detector and stabilization tests with `py -m unittest discover -
 3. **Initialize tracking and calibration:** The detected plate initializes the selected CSRT or KLT tracker. Its radius provides an approximate pixel-to-meter scale; when an ellipse is fitted, the major axis sets the scale and an approximate affine correction compensates for the plate's apparent tilt.
 4. **Track through the video:** For each frame, the program searches near a short-horizon motion prediction for a fresh detection and checks its displacement against both the tracker and a calibrated acceleration tolerance. If a valid detection is unavailable, the tracker can provide a lower-confidence position. Camera motion is estimated independently from background ORB features with RANSAC, excluding the plate area; unreliable estimates do not add a new correction.
 5. **Convert and analyze the path:** Camera-corrected plate/hub positions are converted to meters. Low-confidence samples have less influence, isolated localization jumps are rejected, and short gaps are bridged with weakly weighted interpolation. A two-sided local quadratic fit uses both earlier and later frames before displacement, velocity, acceleration, power, and energy are calculated using the video frame rate and supplied barbell mass. Adjust `--smoothing-window` to control the fit window.
-6. **Export results:** The `output/<video-name>/` folder contains the per-frame `trajectory_analysis.csv`, biomechanical plots, `camera_stabilization.png`, `summary.txt`, and two annotated videos. `annotated.mp4` retains the camera view; `annotated_rectified.mp4` shows the stabilized view with any ellipse-based correction.
+6. **Export results:** The `output/<video-name>-<tracker>-s-<smoothing-window>[-no-stabilization]/` folder contains the per-frame `trajectory_analysis.csv`, biomechanical plots, `camera_stabilization.png`, `summary.txt`, and two annotated videos. The `no-stabilization` suffix is included only when camera stabilization is disabled. `annotated.mp4` retains the camera view; `annotated_rectified.mp4` shows the stabilized view with any ellipse-based correction.
 
 ## Calibration
 

@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import cv2
@@ -13,7 +14,8 @@ from barbell_tracker import (
     detector_point_to_tracker_box,
     is_motion_consistent,
 )
-from main import choose_plate_candidate, parse_args
+from config import smoothing_window_for_fps
+from main import build_output_directory, choose_plate_candidate, parse_args
 from visualization import build_rectified_frame_transforms
 
 
@@ -134,6 +136,31 @@ class PlateDetectorTests(unittest.TestCase):
 
 
 class PlateTrackerTests(unittest.TestCase):
+    def test_smoothing_window_scales_with_frame_rate(self) -> None:
+        self.assertEqual(smoothing_window_for_fps(60.0), 29)
+        self.assertEqual(smoothing_window_for_fps(30.0), 17)
+        self.assertEqual(Biomechanics(60.0).smoothing_window, 29)
+        self.assertEqual(Biomechanics(30.0).smoothing_window, 17)
+
+        with patch("sys.argv", ["main.py", "lift.mov"]):
+            self.assertIsNone(parse_args().smoothing_window)
+        with patch("sys.argv", ["main.py", "lift.mov", "--smoothing-window", "11"]):
+            self.assertEqual(parse_args().smoothing_window, 11)
+
+    def test_output_directory_includes_tracker_smoothing_and_optional_stabilization(self) -> None:
+        self.assertEqual(
+            build_output_directory(
+                r"Videos\lift.session.mp4", "exports", "csrt", 29, True
+            ),
+            Path("exports") / "lift.session-csrt-s-29",
+        )
+        self.assertEqual(
+            build_output_directory(
+                r"Videos\lift.session.mp4", "exports", "klt", 15, False
+            ),
+            Path("exports") / "lift.session-klt-s-15-no-stabilization",
+        )
+
     def test_cli_selects_tracker_and_defaults_to_csrt(self) -> None:
         with patch("sys.argv", ["main.py", "lift.mov"]):
             self.assertEqual(parse_args().tracker, "csrt")
