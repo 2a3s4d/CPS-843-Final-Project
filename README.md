@@ -23,7 +23,7 @@ py -m pip install -r requirements.txt
 ## Run
 
 ```powershell
-py main.py "path\to\lift.mp4" --manual --mass 100 --tracker csrt
+py main.py "path\to\lift.mp4" --mass 100 --tracker csrt
 ```
 
 To run both CSRT and KLT on every MP4, MOV, or AVI in `Videos\`, using the first numeric value in each filename as the mass, run:
